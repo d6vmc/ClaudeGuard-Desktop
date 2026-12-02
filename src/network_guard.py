@@ -190,12 +190,21 @@ def generate_all_subdomains():
                 domains.add(f"{sub}.{apex}")
     return sorted(list(domains))
 
-def sync_hosts_file(block_claude_domains, config):
+def sync_hosts_file(block_claude_domains, config, *, reuse_proxy_denial=False):
     # Keep the staged hosts/rule/request triple consistent until acknowledged.
     trace.configure(config.config, CONFIG_DIR)
     _ensure_pending()
     with open(os.path.join(PENDING_DIR, "sync.lock"), "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if reuse_proxy_denial and block_claude_domains:
+            try:
+                with open(STATUS_FILE, encoding="utf-8") as f:
+                    status = json.load(f)
+                if (status.get("ok") is True and status.get("blocked") is True
+                        and status.get("proxy") is False and "vpn_addresses" not in status):
+                    return True, "Proxy already denied"
+            except (OSError, ValueError, AttributeError):
+                pass
         return _sync_hosts_file(block_claude_domains, config)
 
 

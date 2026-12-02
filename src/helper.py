@@ -91,6 +91,7 @@ def main():
         import time
         from src.proxy_egress import validate_exit_ip
         from pathlib import Path
+        transport_unavailable = sys.argv[2:] == ["--transport-unavailable"]
         result = {"profile_id": profile_id(config), "ok": False, "ip": "", "error": "Proxy is disconnected"}
         # A queued proxy check may start after the user has already selected
         # VPN. Do not wait for a stopped proxy or apply its failure policy.
@@ -105,6 +106,8 @@ def main():
                 raise ValueError("Proxy is disconnected")
             if not config.protection_enabled:
                 raise ValueError("Protection is disabled")
+            if transport_unavailable:
+                raise RuntimeError("The managed proxy is starting or reconnecting")
             expected = validate_exit_ip(config.config.get('expected_exit_ip'))
             cache = Path(config.path).parent / "proxy-health.json"
             try:
@@ -135,8 +138,9 @@ def main():
                     (Path(config.path).parent / "proxy-health.json").unlink(missing_ok=True)
                 except OSError:
                     pass
-            ok, message = sync_hosts_file(True, current)
+            ok, message = sync_hosts_file(True, current, reuse_proxy_denial=transport_unavailable)
             if not ok:
+                result["enforcement_error"] = message
                 result["error"] += "; " + message
         print(json.dumps(result), flush=True)
     elif cmd == "sync_hosts":

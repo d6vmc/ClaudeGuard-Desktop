@@ -10,6 +10,10 @@ source = source.replace(
     'let configPath = NSString(string: "~/.config/claudeguard/config.json").expandingTildeInPath',
     'var configPath = ""')
 harness = r'''
+extension AppDelegate {
+    func verifyTestLuLuPolicy() { finishLuLuCheck(nil) }
+}
+
 final class ModeHarness: AppDelegate {
     var changeModeDuringProbe = false
     var proofAge: TimeInterval = 0
@@ -19,17 +23,19 @@ final class ModeHarness: AppDelegate {
     var syncArguments: [String] = []
     var failAllow = false
     var activePAC = true
+    var networkEnforcementError: String?
+    var desktopClosures = 0
     override func systemPACMatches(_ expected: String) -> Bool { activePAC }
     override func resolvePublicIPWithRetry(attempts: Int = 2, deadline: TimeInterval = 2.0) -> String? {
         precondition(syncArguments.last == "true", "VPN must be blocked before first IP lookup")
         return "192.0.2.1"
     }
-    override func killDesktopIfRunning() -> Bool { false }
-    override func checkProxy() -> (ip: String?, error: String, profileID: String, verifiedAt: TimeInterval) {
+    override func killDesktopIfRunning() -> Bool { desktopClosures += 1; return false }
+    override func checkProxy() -> (ip: String?, error: String, profileID: String, verifiedAt: TimeInterval, enforcementError: String?) {
         probeCalls += 1
         if changeModeDuringProbe { onModeChanged(.vpn) }
-        if proxyEndpoint == "Not configured" { return (nil, "Proxy is not configured", "", 0) }
-        return (reportedIP, "", "test-profile", Date().timeIntervalSince1970 - proofAge)
+        if proxyEndpoint == "Not configured" { return (nil, "Proxy is not configured", "", 0, nil) }
+        return (reportedIP, "", "test-profile", Date().timeIntervalSince1970 - proofAge, networkEnforcementError)
     }
     override func runHelper(_ command: String, _ a1: String, _ a2: String) -> Bool {
         syncCalls += 1
@@ -133,6 +139,22 @@ check.proxyEnabled = true
 check.currentIP = "93.184.216.35"
 precondition(check.desktopLaunchBlockReason() != nil, "A different egress must block a Dock launch")
 print("PASS: normal Desktop launch checks active PAC and a fresh, matching proxy proof")
+
+try! JSONSerialization.data(withJSONObject: initial.merging(["connection_mode": "proxy", "desktop_firewall": "lulu"]) { _, rhs in rhs })
+    .write(to: URL(fileURLWithPath: check.configPath))
+check.loadConfig()
+check.verifyTestLuLuPolicy()
+let beforeOutage = check.desktopClosures
+check.performCheck()
+precondition(check.state == .blocked(ip: "Unavailable") && check.proxyVerifiedAt == 0)
+precondition(check.desktopClosures == beforeOutage, "A protected Desktop must stay open while its proxy is unavailable")
+check.reportedIP = check.expectedExitIP
+check.performCheck()
+precondition(check.state == .allowed(ip: check.expectedExitIP) && check.desktopClosures == beforeOutage)
+check.networkEnforcementError = "Network helper did not confirm denial"
+check.performCheck()
+precondition(check.state == .blocked(ip: "Unavailable") && check.desktopClosures == beforeOutage + 1)
+print("PASS: an isolated Desktop stays open across proxy loss and recovery; failed network enforcement still closes it")
 
 let abcHash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 func release(_ tag: String, draft: Bool = false, digest: String? = "sha256:\(abcHash)", foreign: Bool = false) -> DesktopUpdater.Release {

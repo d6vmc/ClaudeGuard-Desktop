@@ -145,6 +145,8 @@ def private_write(path, content):
 
 
 def run(config, generation):
+    from src.network_guard import sync_hosts_file
+
     profile = config.config.get("managed_proxy")
     if (not isinstance(profile, dict) or profile.get("generation") != generation
             or config.config.get("connection_mode") != "proxy" or not config.protection_enabled
@@ -160,6 +162,12 @@ def run(config, generation):
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.bind(("127.0.0.1", PORT))
+        # A previous bridge can still point at this port. Close it before
+        # reusing the listener so the next start has to prove its exit again.
+        ok, message = sync_hosts_file(True, config, reuse_proxy_denial=True)
+        if not ok:
+            raise RuntimeError(message)
+        (directory / "proxy-health.json").unlink(missing_ok=True)
         if profile["kind"] == "ssh":
             known_hosts = directory / "managed_known_hosts"
             private_write(known_hosts, profile["known_host"])

@@ -12,8 +12,8 @@ private let runtimePython: URL = {
 //
 // State machine: compute one GuardState, touch the system only on transitions
 // (blocking/unblocking domains, killing the app, alerting) — never on every
-// poll. Owns two enforcement surfaces: the Claude Desktop app (force-quit +
-// alert) and the claude/anthropic domains (/etc/hosts + pf). The `claude` CLI
+// poll. An independently filtered Desktop can stay open while its proxy is
+// blocked. The `claude` CLI
 // enforces itself from src/cli_wrapper.py — a background daemon has no terminal.
 
 enum GuardState: Equatable {
@@ -377,6 +377,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Alerted once for the current blocked episode (reset on leaving blocked).
     var hasAlertedThisBlock: Bool = false
     private var luluCheckRunning = false
+    private var luluPolicyVerified = false
     private var luluFailure: String?
     private var luluImporting = false
     private var desktopLaunchRequested = false
@@ -614,6 +615,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         proxyEnabled && (0...7).contains(Date().timeIntervalSince1970 - proxyVerifiedAt)
     }
 
+    private var canKeepDesktopOpenWithoutProxy: Bool {
+        guard protectionEnabled, connectionMode == .proxy, enforcementError == nil else { return false }
+        #if CLAUDEGUARD_DESKTOP_FILTER
+        if desktopFilter.required { return desktopFilter.configured }
+        #endif
+        return usesLuLu && luluPolicyVerified
+    }
+
     // MARK: - Core check
 
     private func refreshLuLu(force: Bool = false) {
@@ -640,6 +649,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func finishLuLuCheck(_ failure: String?) {
         luluCheckRunning = false
+        luluPolicyVerified = failure == nil
         luluFailure = failure.map { $0.isEmpty ? "ClaudeGuard could not verify the LuLu content filter." : $0 }
         if let reason = luluFailure, killDesktopIfRunning() { showBlockedAlert(reason: reason) }
         updateStatusDisplay()
@@ -703,13 +713,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var checkedError = proxyError
         var checkedProfileID = proxyProfileID
         var checkedProxyVerifiedAt: TimeInterval = 0
+        var checkedEnforcementError: String?
         if !protectionEnabled {
             newState = .disabled
         } else if connectionMode == .proxy {
             let result = checkProxy()
             checkedError = result.error
             checkedProfileID = result.profileID
-            if let ip = result.ip, ip == expectedExitIP,
+            checkedEnforcementError = result.enforcementError
+            if checkedEnforcementError == nil, let ip = result.ip, ip == expectedExitIP,
                (0...7).contains(Date().timeIntervalSince1970 - result.verifiedAt) {
                 checkedIP = ip
                 checkedProxyVerifiedAt = result.verifiedAt
@@ -751,7 +763,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if protectionEnabled && connectionMode == .proxy {
             // The proxy helper owns preparation and denial for this mode.
             // A generic sync after a failed proof must not start the engine.
-            enforcementError = nil
+            enforcementError = checkedEnforcementError
             lastAppliedDomainsBlocked = nil
         }
         let previous = state
@@ -810,16 +822,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lastAppliedDomainsBlocked = nil
         }
 
-        // Desktop app kill + alert.
+        // A verified app filter already denies direct traffic in proxy mode.
         switch new {
-        case .blocked:
+        case .blocked where !canKeepDesktopOpenWithoutProxy:
             let killed = killDesktopIfRunning()
             if killed && !hasAlertedThisBlock {   // alert once per blocked episode
                 hasAlertedThisBlock = true
                 showBlockedAlert(reason: connectionMode == .proxy ? "Proxy connection could not be verified. Check Configure Proxy and connection status." : "Your public IP (\(currentIP)) is not in your allowed VPN whitelist.")
             }
-        case .allowed, .disabled, .offline:
-            // offline: don't kill a running app — nothing to protect against.
+        case .blocked, .allowed, .disabled, .offline:
             hasAlertedThisBlock = false
         }
         if protectionEnabled && connectionMode == .proxy { return }
@@ -1186,7 +1197,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return (.checking, menuText("Checking proxy", "Проверяем прокси"))
             }
             return (.ready, menuText("Protection active", "Защита активна"))
-        case .blocked:  return (.blocked, menuText("Connection blocked", "Соединение заблокировано"))
+        case .blocked:
+            if canKeepDesktopOpenWithoutProxy { return (.blocked, menuText("Claude offline", "Claude без сети")) }
+            return (.blocked, menuText("Connection blocked", "Соединение заблокировано"))
         }
     }
 
@@ -1401,32 +1414,33 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.update()
     }
 
-    func checkProxy() -> (ip: String?, error: String, profileID: String, verifiedAt: TimeInterval) {
+    func checkProxy() -> (ip: String?, error: String, profileID: String, verifiedAt: TimeInterval, enforcementError: String?) {
         let timing = SwitchTrace.begin()
         defer { SwitchTrace.end(timing, "helper.proxy_check") }
         let generation = managedProfile?["generation"] as? String
         let managed = generation.flatMap { managedProxy.process(for: $0) }
-        if generation != nil && (!proxyEnabled || managed == nil) {
-            return (nil, proxyEnabled ? "Starting or reconnecting the managed proxy" : "Managed proxy disconnected", "", 0)
-        }
+        let transportUnavailable = generation != nil && (!proxyEnabled || managed == nil)
         let task = Process()
         task.executableURL = runtimePython
-        task.arguments = [NSString(string: "~/.local/share/ClaudeGuard/src/helper.py").expandingTildeInPath, "proxy_check"]
+        task.arguments = [Self.helperPath, "proxy_check"] + (transportUnavailable ? ["--transport-unavailable"] : [])
+        let checkFailure = "ClaudeGuard could not verify the proxy network rules"
         let pipe = Pipe(); task.standardOutput = pipe
         do {
             try task.run()
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             task.waitUntilExit()
-            if let generation, let managed, managedProxy.process(for: generation) !== managed {
-                return (nil, "The managed proxy connection restarted", "", 0)
-            }
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return (nil, "Invalid proxy check response", "", 0)
+                return (nil, "Invalid proxy check response", "", 0, checkFailure)
+            }
+            let enforcementError = json["enforcement_error"] as? String
+            if let generation, let managed, managedProxy.process(for: generation) !== managed {
+                return (nil, "The managed proxy connection restarted", "", 0, enforcementError)
             }
             let ok = json["ok"] as? Bool == true
             return (ok ? json["ip"] as? String : nil, json["error"] as? String ?? "",
-                    json["profile_id"] as? String ?? "", json["verified_at"] as? TimeInterval ?? 0)
-        } catch { return (nil, "Proxy check failed", "", 0) }
+                    json["profile_id"] as? String ?? "", json["verified_at"] as? TimeInterval ?? 0,
+                    enforcementError)
+        } catch { return (nil, "Proxy check failed", "", 0, checkFailure) }
     }
 
     func promptText(title: String, prompt: String, value: String) -> String? {
@@ -1516,7 +1530,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         currentIP = "Unavailable"
         state = .blocked(ip: currentIP)
         writeStateFile()
-        if killDesktopIfRunning() {
+        if !canKeepDesktopOpenWithoutProxy, killDesktopIfRunning() {
             showBlockedAlert(reason: "The managed proxy stopped. ClaudeGuard will verify the exit IPv4 after reconnecting.")
         }
         recheckAsync()
@@ -1761,7 +1775,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 self.loadConfig()
                 if !routingOnly {
-                    _ = self.killDesktopIfRunning()
+                    if !self.canKeepDesktopOpenWithoutProxy { _ = self.killDesktopIfRunning() }
                     self.proxyVerifiedAt = 0
                     self.proxyProfileID = ""
                     self.state = .blocked(ip: "Unavailable")

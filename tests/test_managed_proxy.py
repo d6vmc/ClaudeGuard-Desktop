@@ -16,6 +16,20 @@ from src.config import ConfigManager
 
 
 class ManagedProxyTests(unittest.TestCase):
+    def test_managed_listener_waits_for_previous_bridge_denial(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = SimpleNamespace(
+                path=str(Path(directory) / "config.json"), protection_enabled=True,
+                config={"managed_proxy": {"kind": "xray", "generation": "new"},
+                        "connection_mode": "proxy", "proxy_enabled": True})
+            with patch.object(managed_proxy.socket, "socket"), \
+                    patch("src.network_guard.sync_hosts_file", return_value=(False, "Denial failed")) as deny, \
+                    patch.object(managed_proxy, "supervise") as launch:
+                with self.assertRaisesRegex(RuntimeError, "Denial failed"):
+                    managed_proxy.run(config, "new")
+            deny.assert_called_once_with(True, config, reuse_proxy_denial=True)
+            launch.assert_not_called()
+
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS process events")
     def test_transport_is_reaped_after_application_exit(self):
         payload = ("import socket, sys, time; "

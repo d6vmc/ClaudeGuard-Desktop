@@ -51,6 +51,23 @@ class HelperModeTests(unittest.TestCase):
         probe.assert_not_called()
         sync.assert_not_called()
 
+    def test_unavailable_transport_requests_denial_without_preparing_proxy(self):
+        config = SimpleNamespace(config={'connection_mode': 'proxy',
+                                          'proxy_profile': {'type': 'socks'},
+                                          'expected_exit_ip': '93.184.216.34'}, protection_enabled=True)
+        out = io.StringIO()
+        with patch('src.config.ConfigManager', return_value=config), \
+                patch.object(proxy, 'prepare') as prepare, patch.object(proxy, 'probe') as probe, \
+                patch.object(network_guard, 'sync_hosts_file', return_value=(False, 'Denial failed')) as sync, \
+                patch('sys.argv', [HELPER, 'proxy_check', '--transport-unavailable']), contextlib.redirect_stdout(out):
+            runpy.run_path(HELPER, run_name='__main__')
+        result = json.loads(out.getvalue())
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['enforcement_error'], 'Denial failed')
+        prepare.assert_not_called()
+        probe.assert_not_called()
+        sync.assert_called_once_with(True, config, reuse_proxy_denial=True)
+
     def test_failed_old_check_does_not_block_new_vpn(self):
         old = SimpleNamespace(config={'connection_mode': 'proxy', 'proxy_profile': None},
                               path='/nonexistent/claudeguard/config.json')
